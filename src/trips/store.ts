@@ -107,8 +107,13 @@ export interface TripGateway {
   fetchOlder(vehicleId: string, boundary: Timestamp, max: number): Promise<TripIdentified[]>,
   /** その年の記録（古い順）と、前年までの最後の記録を取得する。 */
   fetchYear(vehicleId: string, year: number): Promise<{ trips: TripIdentified[], base: TripIdentified | null }>,
-  /** boundary より古い記録のうち、いちばん新しいものを 1 件取得する。 */
-  fetchLastBefore(vehicleId: string, boundary: Timestamp): Promise<TripIdentified | null>,
+  /**
+   * boundary より古い記録のうち、いちばん新しいものを 1 件取得する。
+   * excludeId を渡すと、その記録は飛ばす（編集中の記録自身を前後に数えないため）。
+   */
+  fetchLastBefore(vehicleId: string, boundary: Timestamp, excludeId?: string): Promise<TripIdentified | null>,
+  /** 記録を 1 件取得する。無ければ null。 */
+  fetchTrip(vehicleId: string, tripId: string): Promise<TripIdentified | null>,
 }
 
 /**
@@ -118,11 +123,12 @@ export interface TripGateway {
  * ウィンドウの出入り、読み足しの境界の重なり）上書きになるだけなので、
  * 重複も取りこぼしも起きない。
  *
- * 一度読み込んだ記録は捨てない。走行記録は追加しかできない（ルールが
- * `vehicles/{vid}/trips/{tid}` に許すのは get / list / create だけ）ので、
- * 購読しているウィンドウから記録が消えるのは「新しい記録に押し出された」
- * ときだけであり、削除ではないため。押し出されただけの記録を捨てると、
- * 読み足した範囲との間に穴が開く。
+ * 一度読み込んだ記録は捨てない。走行記録は削除できない（ルールが
+ * `vehicles/{vid}/trips/{tid}` に delete を許さない）ので、購読している
+ * ウィンドウから記録が消えるのは「新しい記録に押し出された」か「日時が
+ * 編集されてウィンドウの外へ移った」ときだけであり、削除ではないため。
+ * 押し出されただけの記録を捨てると、読み足した範囲との間に穴が開く。
+ * 日時の編集で外へ移った記録は、取り直して差し替える（下の refetchMoved）。
  *
  * ウィンドウの出入りと削除は listener からは同じ removed として届き、
  * 見分けられない。だから見分けようとせず、ID で持ち続けることにしている。
@@ -156,6 +162,8 @@ interface Entry {
    * 配列から毎回索引を作り直さずに済み、同じ記録かどうかを ID だけで決められる。
    */
   byId: Map<string, TripIdentified>,
+  /** 直前に届いたウィンドウに載っていた記録の ID */
+  windowIds: Set<string>,
 }
 
 export interface TripStore {
@@ -175,8 +183,19 @@ export interface TripStore {
   loadYear(vehicleId: string, year: number, force?: boolean): void,
   /** 記録を追加したあとなど、覚えている集計を捨てる。 */
   invalidateYears(vehicleId: string): void,
-  /** timestamp より古い記録のうち、いちばん新しいものを返す。 */
-  findPrevious(vehicleId: string, timestamp: Timestamp): Promise<TripIdentified | null>,
+  /**
+   * 自分で編集した記録を取り込む。
+   *
+   * 購読しているウィンドウの記録なら listener からも届くが、読み足した範囲の
+   * 記録は購読していないので、ここで差し替えないと古いまま残る。覚えている
+   * 集計も合わなくなるので捨てる。
+   */
+  applyEdit(vehicleId: string, trip: TripIdentified): void,
+  /**
+   * timestamp より古い記録のうち、いちばん新しいものを返す。
+   * excludeId の記録は数えない（編集中の記録自身を「前の記録」にしないため）。
+   */
+  findPrevious(vehicleId: string, timestamp: Timestamp, excludeId?: string): Promise<TripIdentified | null>,
   /** すべての購読を解除する。 */
   dispose(): void,
 }
@@ -245,6 +264,7 @@ export function createTripStore(gateway: TripGateway, {
       windowFull: false,
       moreBeyondPaged: null,
       byId: new Map(),
+      windowIds: new Set(),
     };
     entries.set(vehicleId, entry);
     state = { ...state, trips: { ...state.trips, [vehicleId]: EMPTY_TRIPS_STATE } };
@@ -257,6 +277,8 @@ export function createTripStore(gateway: TripGateway, {
         // ウィンドウが上限まで埋まっていれば、その先にまだ記録がありそうだと分かる。
         // ただし読み足したあとは、下端の判断は読み足しの結果のほうが正しい
         entry.windowFull = window.trips.length > pageSize;
+        const moved = movedOutOfWindow(entry, window.trips);
+        entry.windowIds = new Set(window.trips.map(({ id }) => id));
         patchTrips(vehicleId, {
           trips: absorbTrips(entry.byId, window.trips),
           // 空のキャッシュから届く空のスナップショットを完了と見なすと、1 件も
@@ -265,6 +287,7 @@ export function createTripStore(gateway: TripGateway, {
           hasMore: hasMore(entry),
           failure: window.synced ? '' : current.failure,
         });
+        moved.forEach((id) => refetchMoved(vehicleId, id));
       },
       onError: () => {
         if (!entries.has(vehicleId)) return;
@@ -284,6 +307,41 @@ export function createTripStore(gateway: TripGateway, {
     // 追加したあとに溢れたぶんを捨ててから、まとめて知らせる
     evict();
     emit();
+  }
+
+  /**
+   * ウィンドウから外れた記録のうち、押し出されたのではなく（ほかの端末で）
+   * 日時が編集されて外へ移ったものを返す。
+   *
+   * 押し出された記録は、新しいウィンドウのいちばん古い記録より新しくはない。
+   * 手元の日時のままでウィンドウの中に収まるはずなのに外れたなら、日時が
+   * 書き換わったと分かる。外れたときの中身は listener から届かないので、
+   * 1 件ずつ取り直す（日時の編集はまれなので、読み取りはほとんど増えない）。
+   * 同じ日時で並んだ記録は見分けが付かないので取り直す側に倒す（害は 1 件の
+   * 読み取りだけ）。
+   */
+  function movedOutOfWindow(entry: Entry, trips: TripIdentified[]): string[] {
+    const oldest = trips[trips.length - 1];
+    if (!oldest) return [];
+    const present = new Set(trips.map(({ id }) => id));
+    return Array.from(entry.windowIds).filter((id) => {
+      if (present.has(id)) return false;
+      const known = entry.byId.get(id);
+      return !!known && compareTimestamp(known.timestamp, oldest.timestamp) >= 0;
+    });
+  }
+
+  function refetchMoved(vehicleId: string, tripId: string) {
+    gateway.fetchTrip(vehicleId, tripId).then((trip) => {
+      const entry = entries.get(vehicleId);
+      if (!entry || !trip) return;
+      // 取り直すあいだにウィンドウへ戻ってきていれば、そちらのほうが新しい
+      if (entry.windowIds.has(tripId)) return;
+      patchTrips(vehicleId, { trips: absorbTrips(entry.byId, [trip]) });
+      invalidateYears(vehicleId);
+    }, () => {
+      // 取り直せなくても一覧は壊れない（日時が古いまま残るだけ）。次に開き直せば直る
+    });
   }
 
   function loadMore(vehicleId: string) {
@@ -346,13 +404,18 @@ export function createTripStore(gateway: TripGateway, {
     loadMore,
     loadYear,
     invalidateYears,
-    findPrevious(vehicleId, timestamp) {
+    applyEdit(vehicleId, trip) {
+      const entry = entries.get(vehicleId);
+      if (entry) patchTrips(vehicleId, { trips: absorbTrips(entry.byId, [trip]) });
+      invalidateYears(vehicleId);
+    },
+    findPrevious(vehicleId, timestamp, excludeId) {
       const current = state.trips[vehicleId] || EMPTY_TRIPS_STATE;
       // 読み込み済みの範囲に収まっているなら、問い合わせずに済ませる
-      const loaded = current.trips.find((trip) => compareTimestamp(trip.timestamp, timestamp) < 0);
+      const loaded = current.trips.find((trip) => trip.id !== excludeId && compareTimestamp(trip.timestamp, timestamp) < 0);
       if (loaded) return Promise.resolve(loaded);
       if (!current.hasMore) return Promise.resolve(null);
-      return gateway.fetchLastBefore(vehicleId, timestamp);
+      return gateway.fetchLastBefore(vehicleId, timestamp, excludeId);
     },
     dispose() {
       disposed = true;

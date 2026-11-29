@@ -1,5 +1,7 @@
 import {
   Timestamp,
+  doc,
+  getDoc,
   getDocs,
   limit as limitTo,
   onSnapshot,
@@ -90,14 +92,21 @@ export function createFirestoreTripGateway(db: Firestore): TripGateway {
       };
     },
 
-    async fetchLastBefore(vehicleId: string, boundary: Timestamp) {
+    async fetchLastBefore(vehicleId: string, boundary: Timestamp, excludeId?: string) {
+      // 飛ばす記録があるなら 1 件多く読む（飛ばした次の 1 件が要る）
       const snapshot = await getDocs(query(
         tripsCollection(db, vehicleId),
         where('timestamp', '<', boundary),
         orderBy('timestamp', 'desc'),
-        limitTo(1),
+        limitTo(excludeId ? 2 : 1),
       ));
-      return snapshot.docs.length ? toTrip(snapshot.docs[0]) : null;
+      const found = snapshot.docs.find(({ id }) => id !== excludeId);
+      return found ? toTrip(found) : null;
+    },
+
+    async fetchTrip(vehicleId: string, tripId: string) {
+      const snapshot = await getDoc(doc(tripsCollection(db, vehicleId), tripId));
+      return snapshot.exists() ? { ...snapshot.data(), id: snapshot.id } : null;
     },
   };
 }

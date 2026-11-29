@@ -23,10 +23,11 @@ const ids = (trips: TripIdentified[]) => trips.map(({ id }) => id);
 function createFakeGateway() {
   const windows = new Map<string, LatestHandlers>();
   const unsubscribed: string[] = [];
-  const calls = { subscribe: [] as string[], fetchOlder: 0, fetchYear: 0, fetchLastBefore: 0 };
+  const calls = { subscribe: [] as string[], fetchOlder: 0, fetchYear: 0, fetchLastBefore: [] as (string | undefined)[], fetchTrip: [] as string[] };
   let older: TripIdentified[] = [];
   let year: { trips: TripIdentified[], base: TripIdentified | null } = { trips: [], base: null };
   let lastBefore: TripIdentified | null = null;
+  const stored = new Map<string, TripIdentified>();
   let failNext = false;
 
   const gateway: TripGateway = {
@@ -46,9 +47,13 @@ function createFakeGateway() {
       calls.fetchYear += 1;
       return failNext ? Promise.reject(new Error('失敗')) : Promise.resolve(year);
     },
-    fetchLastBefore() {
-      calls.fetchLastBefore += 1;
+    fetchLastBefore(_vehicleId, _boundary, excludeId) {
+      calls.fetchLastBefore.push(excludeId);
       return Promise.resolve(lastBefore);
+    },
+    fetchTrip(_vehicleId, tripId) {
+      calls.fetchTrip.push(tripId);
+      return Promise.resolve(stored.get(tripId) ?? null);
     },
   };
 
@@ -64,6 +69,7 @@ function createFakeGateway() {
     setYear(value: { trips: TripIdentified[], base: TripIdentified | null }) { year = value; },
     setLastBefore(value: TripIdentified | null) { lastBefore = value; },
     setFailNext(value: boolean) { failNext = value; },
+    setStored(value: TripIdentified) { stored.set(value.id, value); },
   };
 }
 
@@ -293,12 +299,12 @@ test('前の記録は、読み込み済みの範囲にあれば問い合わせ�
   fake.emit('v1', [trip('c', 3, 130), trip('b', 2, 120), trip('a', 1, 110)]);
 
   expect(await store.findPrevious('v1', ts(4))).toMatchObject({ id: 'c' });
-  expect(fake.calls.fetchLastBefore).toBe(0);
+  expect(fake.calls.fetchLastBefore).toHaveLength(0);
 
   // 読み込み済みより古い日時は、範囲の外なので 1 件だけ問い合わせる
   fake.setLastBefore(trip('z', 0, 90));
   expect(await store.findPrevious('v1', ts(1))).toMatchObject({ id: 'z' });
-  expect(fake.calls.fetchLastBefore).toBe(1);
+  expect(fake.calls.fetchLastBefore).toHaveLength(1);
 });
 
 test('続きが無いと分かっていれば、前の記録も問い合わせない', async () => {
@@ -307,7 +313,7 @@ test('続きが無いと分かっていれば、前の記録も問い合わせ�
   store.watch('v1');
   fake.emit('v1', [trip('b', 2, 120), trip('a', 1, 110)]);
   expect(await store.findPrevious('v1', ts(1))).toBeNull();
-  expect(fake.calls.fetchLastBefore).toBe(0);
+  expect(fake.calls.fetchLastBefore).toHaveLength(0);
 });
 
 test('見張りが諦めたら知らせ、遅れて届いたら取り下げる', () => {
@@ -345,4 +351,62 @@ test('状態が変わったら購読者に知らせる', () => {
   unsubscribe();
   fake.emit('v1', [trip('b', 2, 120), trip('a', 1, 110)]);
   expect(listener.mock.calls.length).toBe(before);
+});
+
+test('前の記録を探すとき、編集中の記録自身は数えない', async () => {
+  const fake = createFakeGateway();
+  const store = createTripStore(fake.gateway, { pageSize: 2 });
+  store.watch('v1');
+  fake.emit('v1', [trip('c', 3, 130), trip('b', 2, 120), trip('a', 1, 110)]);
+  expect(await store.findPrevious('v1', ts(4), 'c')).toMatchObject({ id: 'b' });
+  // 範囲の外まで探すときも、飛ばす記録を読み取り口へ伝える
+  fake.setLastBefore(trip('z', 0, 90));
+  await store.findPrevious('v1', ts(2), 'a');
+  expect(fake.calls.fetchLastBefore).toEqual(['a']);
+});
+
+test('編集した記録は、読み足した範囲にあっても差し替わり、集計は取り直す', async () => {
+  const fake = createFakeGateway();
+  const store = createTripStore(fake.gateway, { pageSize: 2 });
+  store.watch('v1');
+  fake.emit('v1', [trip('d', 4, 140), trip('c', 3, 130), trip('b', 2, 120)]);
+  fake.setOlder([trip('b', 2, 120), trip('a', 1, 110)]);
+  store.loadMore('v1');
+  await flush();
+  store.loadYear('v1', 1970);
+  await flush();
+
+  // a は購読していない範囲なので、listener からは届かない
+  store.applyEdit('v1', { ...trip('a', 1, 111, '私用'), revision: 1 });
+  const state = store.getState();
+  expect(state.trips.v1.trips.find(({ id }) => id === 'a')).toMatchObject({ odo: 111, class: '私用', revision: 1 });
+  expect(ids(state.trips.v1.trips)).toEqual(['d', 'c', 'b', 'a']);
+  expect(state.years[yearKey('v1', 1970)]).toBeUndefined();
+});
+
+test('ほかの端末で日時が編集されてウィンドウの外へ移った記録は、取り直す', async () => {
+  const fake = createFakeGateway();
+  const store = createTripStore(fake.gateway, { pageSize: 2 });
+  store.watch('v1');
+  fake.emit('v1', [trip('d', 4, 140), trip('c', 3, 130), trip('b', 2, 120)]);
+  // c の日時が古いほうへ動いた。ウィンドウからは消え、代わりに a が入る。
+  // 消えたときの中身は listener から届かない
+  fake.setStored({ ...trip('c', 0, 100), revision: 1 });
+  fake.emit('v1', [trip('d', 4, 140), trip('b', 2, 120), trip('a', 1, 110)]);
+  await flush();
+  expect(fake.calls.fetchTrip).toEqual(['c']);
+  const state = store.getState().trips.v1;
+  expect(ids(state.trips)).toEqual(['d', 'b', 'a', 'c']);
+  expect(state.trips[3]).toMatchObject({ odo: 100, revision: 1 });
+});
+
+test('新しい記録に押し出されただけの記録は、取り直さない', async () => {
+  const fake = createFakeGateway();
+  const store = createTripStore(fake.gateway, { pageSize: 2 });
+  store.watch('v1');
+  fake.emit('v1', [trip('c', 3, 130), trip('b', 2, 120), trip('a', 1, 110)]);
+  fake.emit('v1', [trip('d', 4, 140), trip('c', 3, 130), trip('b', 2, 120)]);
+  await flush();
+  expect(fake.calls.fetchTrip).toEqual([]);
+  expect(ids(store.getState().trips.v1.trips)).toEqual(['d', 'c', 'b', 'a']);
 });

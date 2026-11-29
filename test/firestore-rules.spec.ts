@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { Timestamp, addDoc, collection, deleteDoc, doc, getDoc, getDocs, query, where, setDoc, updateDoc, deleteField } from "@firebase/firestore";
+import { Timestamp, addDoc, collection, deleteDoc, doc, getDoc, getDocs, query, where, setDoc, updateDoc, deleteField, writeBatch, serverTimestamp } from "@firebase/firestore";
 import { RulesTestEnvironment, assertFails, assertSucceeds, initializeTestEnvironment } from "@firebase/rules-unit-testing";
 
 // 合成スクリプトは素の CommonJS なので require で読む
@@ -417,22 +417,197 @@ describe.each(roots)('Firestore security rules (%s)', (_label, root) => {
       test('a write only user cannot get a trip', async () => {
         await assertFails(getDocs(col(env.authenticatedContext(writeOnlyUid).firestore(), 'vehicles', vid, 'trips')));
       });
-      // 走行記録は追加しかできない。クライアント側の購読（src/trips/store.ts）は
-      // 「購読しているウィンドウから記録が消えたのは、新しい記録に押し出された
-      // ときだけで、削除ではない」という前提で、一度読み込んだ記録を
-      // ドキュメント ID で持ち続けている。ウィンドウの出入りと削除は listener
-      // からは同じ removed として届いて見分けが付かないため、この前提が崩れると
-      // 消えた記録が一覧に残る。前提をここで固定しておく。
-      test('nobody can update a trip', async () => {
+      test('new trip with extra fields should be denied', async () => {
+        // 編集回数（revision）は編集でしか付かない。作成時に付けると、履歴の無い
+        // 「編集済み」の記録が作れてしまう
         await Promise.all([
-          assertFails(updateDoc(document(env.authenticatedContext(uid).firestore(), 'vehicles', vid, 'trips', tid), {
-            odo: 99.9,
+          assertFails(addDoc(col(env.authenticatedContext(uid).firestore(), 'vehicles', vid, 'trips'), {
+            timestamp: Timestamp.fromDate(offsetHours(new Date(), -1)),
+            odo: 6.5,
+            class: 'Business',
+            revision: 1,
           })),
-          assertFails(updateDoc(document(env.authenticatedContext(writeOnlyUid).firestore(), 'vehicles', vid, 'trips', tid), {
-            odo: 99.9,
+          assertFails(addDoc(col(env.authenticatedContext(uid).firestore(), 'vehicles', vid, 'trips'), {
+            timestamp: Timestamp.fromDate(offsetHours(new Date(), -1)),
+            odo: '6.5',
+            class: 'Business',
           })),
         ]);
       });
+
+      describe('editing', () => {
+        const original = {
+          timestamp: Timestamp.fromDate(new Date(2024, 0, 1, 9)),
+          odo: 100,
+          class: 'Business',
+        };
+        const changed = {
+          timestamp: Timestamp.fromDate(new Date(2024, 0, 1, 10)),
+          odo: 101,
+          class: 'Private',
+        };
+
+        // 編集の対象にする記録を、毎回まっさらな状態で用意する
+        async function freshTrip(data: Record<string, unknown> = original): Promise<string> {
+          let id = '';
+          await env.withSecurityRulesDisabled(async (ctx) => {
+            ({ id } = await addDoc(col(ctx.firestore(), 'vehicles', vid, 'trips'), data));
+          });
+          return id;
+        }
+
+        // アプリ（src/trips/revisions.ts）と同じ形の編集
+        function edit(user: string, trip: string, {
+          before = original as Record<string, unknown>,
+          after = changed as Record<string, unknown>,
+          // 記録へ実際に書く値。省略すると履歴の after と同じ
+          tripAfter = undefined as Record<string, unknown> | undefined,
+          revision = 1,
+          revisionId = String(revision),
+          editedBy = user,
+          editedAt = serverTimestamp() as unknown,
+          reason = '入力ミス' as unknown,
+          writeTrip = true,
+          writeRevision = true,
+        } = {}) {
+          const firestore = env.authenticatedContext(user).firestore();
+          const batch = writeBatch(firestore);
+          if (writeTrip) batch.update(document(firestore, 'vehicles', vid, 'trips', trip), { ...(tripAfter ?? after), revision });
+          if (writeRevision) {
+            batch.set(document(firestore, 'vehicles', vid, 'trips', trip, 'revisions', revisionId), {
+              before, after, editedBy, editedAt, reason,
+            });
+          }
+          return batch.commit();
+        }
+
+        test('a write permitted user can edit a trip together with its history', async () => {
+          const [a, b] = await Promise.all([freshTrip(), freshTrip()]);
+          await Promise.all([
+            assertSucceeds(edit(uid, a)),
+            assertSucceeds(edit(writeOnlyUid, b, { reason: '' })),
+          ]);
+          // 続けての編集は番号を 1 つ進め、直前の値を before に写す
+          await assertSucceeds(edit(uid, a, {
+            before: changed,
+            after: { ...changed, odo: 102 },
+            revision: 2,
+          }));
+        });
+
+        test('a trip cannot be edited without leaving a history', async () => {
+          const trip = await freshTrip();
+          await Promise.all([
+            assertFails(edit(uid, trip, { writeRevision: false })),
+            // revision を付けない素の書き換えも通らない
+            assertFails(updateDoc(document(env.authenticatedContext(uid).firestore(), 'vehicles', vid, 'trips', trip), {
+              odo: 99.9,
+            })),
+          ]);
+        });
+
+        test('a history cannot be added without editing the trip', async () => {
+          const trip = await freshTrip();
+          await assertFails(edit(uid, trip, { writeTrip: false }));
+        });
+
+        test('the revision number must advance by exactly one', async () => {
+          const trip = await freshTrip();
+          await Promise.all([
+            assertFails(edit(uid, trip, { revision: 2 })),
+            assertFails(edit(uid, trip, { revision: 0 })),
+            // 番号と履歴の ID が食い違う
+            assertFails(edit(uid, trip, { revision: 1, revisionId: '2' })),
+            assertFails(edit(uid, trip, { revision: 1, revisionId: '01' })),
+          ]);
+        });
+
+        test('the history must match the trip before and after the edit', async () => {
+          const trip = await freshTrip();
+          await Promise.all([
+            assertFails(edit(uid, trip, { before: { ...original, odo: 50 } })),
+            assertFails(edit(uid, trip, { before: { ...original, class: 'Private' } })),
+            assertFails(edit(uid, trip, { before: { ...original, timestamp: changed.timestamp } })),
+            assertFails(edit(uid, trip, { before: { odo: 100, class: 'Business' } })),
+            // 記録には 101 を書き、履歴には 200 と書く
+            assertFails(edit(uid, trip, { after: { ...changed, odo: 200 }, tripAfter: changed })),
+            assertFails(edit(uid, trip, { after: { ...changed, extra: 1 }, tripAfter: changed })),
+          ]);
+        });
+
+        test('the editor and the time are those of the request', async () => {
+          const trip = await freshTrip();
+          await Promise.all([
+            assertFails(edit(uid, trip, { editedBy: readOnlyUid })),
+            assertFails(edit(uid, trip, { editedAt: Timestamp.fromDate(new Date(2000, 0, 1)) })),
+            assertFails(edit(uid, trip, { reason: 'x'.repeat(201) })),
+            assertFails(edit(uid, trip, { reason: 1 })),
+          ]);
+        });
+
+        test('only the fields of a trip can be edited, with valid values', async () => {
+          const trip = await freshTrip();
+          await Promise.all([
+            assertFails(edit(uid, trip, { after: { ...changed, class: 'NotSpecified' } })),
+            assertFails(edit(uid, trip, { after: { ...changed, odo: '101' } })),
+          ]);
+        });
+
+        test('a class removed from the vehicle can be kept while editing other fields', async () => {
+          const trip = await freshTrip({ ...original, class: 'Retired' });
+          await assertSucceeds(edit(uid, trip, {
+            before: { ...original, class: 'Retired' },
+            after: { ...original, class: 'Retired', odo: 100.5 },
+          }));
+        });
+
+        test('read only and unauthenticated users cannot edit a trip', async () => {
+          const trip = await freshTrip();
+          await assertFails(edit(readOnlyUid, trip));
+          const firestore = env.unauthenticatedContext().firestore();
+          const batch = writeBatch(firestore);
+          batch.update(document(firestore, 'vehicles', vid, 'trips', trip), { ...changed, revision: 1 });
+          batch.set(document(firestore, 'vehicles', vid, 'trips', trip, 'revisions', '1'), {
+            before: original, after: changed, editedBy: 'x', editedAt: serverTimestamp(), reason: '',
+          });
+          await assertFails(batch.commit());
+        });
+
+        test('readers can read the history, others cannot', async () => {
+          const trip = await freshTrip();
+          await assertSucceeds(edit(uid, trip));
+          await Promise.all([
+            assertSucceeds(getDocs(col(env.authenticatedContext(uid).firestore(), 'vehicles', vid, 'trips', trip, 'revisions'))),
+            assertSucceeds(getDoc(document(env.authenticatedContext(readOnlyUid).firestore(), 'vehicles', vid, 'trips', trip, 'revisions', '1'))),
+            assertFails(getDocs(col(env.authenticatedContext(writeOnlyUid).firestore(), 'vehicles', vid, 'trips', trip, 'revisions'))),
+            assertFails(getDocs(col(env.unauthenticatedContext().firestore(), 'vehicles', vid, 'trips', trip, 'revisions'))),
+          ]);
+        });
+
+        // 改竄を防ぐ要。残った履歴は誰にも書き換えられず、消せず、同じ番号で
+        // 作り直すこともできない
+        test('nobody can rewrite or delete a history', async () => {
+          const trip = await freshTrip();
+          await assertSucceeds(edit(uid, trip));
+          const firestore = env.authenticatedContext(uid).firestore();
+          const ref = document(firestore, 'vehicles', vid, 'trips', trip, 'revisions', '1');
+          await Promise.all([
+            assertFails(updateDoc(ref, { reason: '書き換え' })),
+            assertFails(deleteDoc(ref)),
+            assertFails(deleteDoc(document(env.authenticatedContext(writeOnlyUid).firestore(), 'vehicles', vid, 'trips', trip, 'revisions', '1'))),
+            // 記録を元に戻しつつ、同じ番号の履歴を上書きする
+            assertFails(edit(uid, trip, { before: changed, after: original, revision: 1 })),
+          ]);
+        });
+      });
+
+      // 走行記録は削除できない。クライアント側の購読（src/trips/store.ts）は
+      // 「購読しているウィンドウから記録が消えたのは、押し出されたか日時が
+      // 編集されたときだけで、削除ではない」という前提で、一度読み込んだ記録を
+      // ドキュメント ID で持ち続けている。ウィンドウの出入りと削除は listener
+      // からは同じ removed として届いて見分けが付かないため、この前提が崩れると
+      // 消えた記録が一覧に残る。前提をここで固定しておく。編集履歴の改竄防止
+      // （記録ごと消して作り直す）のためにも、削除は許さない。
       test('nobody can delete a trip', async () => {
         await Promise.all([
           assertFails(deleteDoc(document(env.authenticatedContext(uid).firestore(), 'vehicles', vid, 'trips', tid))),
