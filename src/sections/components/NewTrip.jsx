@@ -6,20 +6,50 @@ function toLocalInputValue(d) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-export default function NewTrip({ minOdo = 0, classOptions = [], onSubmit, onCancel }) {
+// 記録の追加と編集で共用するフォーム。
+//
+// initial を渡すと編集になる。入力欄はその記録の値で埋まり、編集の理由を
+// 尋ねる欄が増える（理由は編集履歴に残る）。onSubmit は (記録, 理由) で呼ばれる。
+/**
+ * @param {{
+ *   minOdo?: number,
+ *   classOptions?: string[],
+ *   onSubmit: (trip: import('../../firestore/definitions/Trip').TripFields, reason: string) => Promise<string | null>,
+ *   onCancel: () => void,
+ *   initial?: import('../../firestore/definitions/Trip').TripFields | null,
+ *   maxReasonLength?: number,
+ * }} props
+ */
+export default function NewTrip({
+  minOdo = 0,
+  classOptions = [],
+  onSubmit,
+  onCancel,
+  initial = null,
+  maxReasonLength = 200,
+}) {
+  const editing = !!initial;
   const odoInput = useRef(null);
-  const [newODO, setNewODO] = useState(minOdo > 0 ? minOdo : 0);
-  const [newClass, setNewClass] = useState(classOptions[0]);
-  // 既定値は現在時刻。必要に応じて入力欄で調整する。
-  const [dateTimeLocal, setDateTimeLocal] = useState(() => toLocalInputValue(new Date()));
+  const [newODO, setNewODO] = useState(initial ? initial.odo : (minOdo > 0 ? minOdo : 0));
+  const [newClass, setNewClass] = useState(initial ? initial.class : classOptions[0]);
+  // 既定値は現在時刻（編集なら記録の日時）。必要に応じて入力欄で調整する。
+  const [dateTimeLocal, setDateTimeLocal] = useState(() => toLocalInputValue(initial ? initial.timestamp.toDate() : new Date()));
+  const [reason, setReason] = useState('');
   const [error, setError] = useState('');
   // 送信中は二重送信を防ぐ。onSubmit は前後の記録を問い合わせることがあり、
   // 即座には返らない
   const [submitting, setSubmitting] = useState(false);
 
+  // 編集では、車両の分類から外された分類のままでも残せるようにする
+  // （ルールも、分類を変えない編集なら通す）
+  const shownClasses = editing && !classOptions.includes(initial.class)
+    ? [...classOptions, initial.class]
+    : classOptions;
+
   useEffect(() => {
+    if (editing) return;
     setNewClass((prev) => (classOptions.includes(prev) ? prev : classOptions[0]));
-  }, [classOptions]);
+  }, [classOptions, editing]);
 
   useEffect(() => {
     setNewODO((odo) => (odo < minOdo ? minOdo : odo));
@@ -49,17 +79,35 @@ export default function NewTrip({ minOdo = 0, classOptions = [], onSubmit, onCan
       setError(`総走行距離 (ODO) は ${minOdo} km 以上で入力してください`);
       return;
     }
+    const timestamp = Timestamp.fromDate(date);
+    if (editing) {
+      // datetime-local は秒までしか持たないので、ミリ秒以下は元の値と比べない
+      const sameTime = Math.floor(initial.timestamp.toMillis() / 1000) === Math.floor(timestamp.toMillis() / 1000);
+      if (sameTime && newODO === initial.odo && newClass === initial.class) {
+        setError('変更がありません');
+        return;
+      }
+      if (reason.length > maxReasonLength) {
+        setError(`編集の理由は ${maxReasonLength} 文字以内で入力してください`);
+        return;
+      }
+    }
     // onSubmit は却下時に理由（文字列）を返す。成功時は null。
     setSubmitting(true);
     try {
       const rejection = await onSubmit({
-        timestamp: Timestamp.fromDate(date),
+        // 日時を変えていなければ元の値のまま（秒未満を落とさない）
+        timestamp: editing && Math.floor(initial.timestamp.toMillis() / 1000) === Math.floor(timestamp.toMillis() / 1000)
+          ? initial.timestamp
+          : timestamp,
         odo: newODO,
         class: newClass,
-      });
+      }, reason.trim());
       if (rejection) setError(rejection);
     } catch {
-      setError('記録できませんでした。通信状況を確認して、もう一度お試しください');
+      setError(editing
+        ? '保存できませんでした。通信状況を確認して、もう一度お試しください'
+        : '記録できませんでした。通信状況を確認して、もう一度お試しください');
     } finally {
       setSubmitting(false);
     }
@@ -67,7 +115,7 @@ export default function NewTrip({ minOdo = 0, classOptions = [], onSubmit, onCan
 
   return (
     <form className="space-y-2" onSubmit={handleSubmit}>
-      <h3 className="text-base font-bold text-center">走行記録を追加</h3>
+      <h3 className="text-base font-bold text-center">{editing ? '走行記録を編集' : '走行記録を追加'}</h3>
 
       {/* ODO */}
       <label className="block">
@@ -92,7 +140,7 @@ export default function NewTrip({ minOdo = 0, classOptions = [], onSubmit, onCan
       <div>
         <span className="text-xs font-medium text-gray-600">分類</span>
         <div className="flex flex-wrap gap-2 mt-1">
-          {classOptions.map((classOption) => (
+          {shownClasses.map((classOption) => (
             <button
               key={classOption}
               type="button"
@@ -119,6 +167,21 @@ export default function NewTrip({ minOdo = 0, classOptions = [], onSubmit, onCan
         />
       </label>
 
+      {/* 編集の理由（編集履歴に残る） */}
+      {editing && (
+        <label className="block">
+          <span className="text-xs font-medium text-gray-600">編集の理由（任意・履歴に残ります）</span>
+          <input
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            type="text"
+            maxLength={maxReasonLength}
+            placeholder="例: ODO の入力ミス"
+            className="w-full text-base border rounded-lg px-3 py-2 mt-1 border-gray-300 focus:outline-none focus:border-lime-500"
+          />
+        </label>
+      )}
+
       {/* エラー表示 */}
       {error && <p className="text-sm text-red-600 text-center" role="alert">{error}</p>}
 
@@ -136,7 +199,7 @@ export default function NewTrip({ minOdo = 0, classOptions = [], onSubmit, onCan
           disabled={submitting}
           className="flex-1 bg-lime-500 text-white rounded-xl py-2.5 font-bold shadow active:bg-lime-600 disabled:opacity-60"
         >
-          {submitting ? '記録中…' : '記録する'}
+          {editing ? (submitting ? '保存中…' : '保存する') : (submitting ? '記録中…' : '記録する')}
         </button>
       </div>
     </form>

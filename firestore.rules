@@ -73,7 +73,59 @@ service cloud.firestore {
     }
 
     function isValidNewTrip(vehicle, incoming) {
-      return incoming.class in get(vehicle).data.classes;
+      return incoming.keys().hasAll(['odo', 'class', 'timestamp'])
+        && incoming.keys().hasOnly(['odo', 'class', 'timestamp'])
+        && incoming.odo is number
+        && incoming.timestamp is timestamp
+        && incoming.class in get(vehicle).data.classes;
+    }
+
+    // 走行記録の編集。改竄を防ぐため、編集は必ず編集履歴（revisions）の追加と
+    // 同じバッチで行わせる。
+    //
+    //   - 記録の revision は編集のたびに 1 つずつ増える（未編集の記録には無く、0 扱い）
+    //   - 同じバッチで revisions/<新しい revision> を作らなければ更新できない
+    //   - 履歴の側は、編集前（get）と編集後（getAfter）の記録の中身と一致しなければ
+    //     作れない。編集者と日時もサーバーが確かめる
+    //   - 履歴は作るだけで、書き換えも削除もできない。番号が埋まっているので、
+    //     同じ番号で作り直すこともできない（既存への create は update 扱い）
+    //
+    // こうして revisions/1 の before が最初に記録された値、最後の after が
+    // 現在の値になり、その間の変更がすべて途切れずに残る。
+    function isValidTripUpdate(vehicle, incoming, current) {
+      return incoming.diff(current).affectedKeys().hasOnly(['odo', 'class', 'timestamp', 'revision'])
+        && incoming.revision == current.get('revision', 0) + 1
+        && incoming.odo is number
+        && incoming.timestamp is timestamp
+        // 車両の分類から外された分類のままでも、ほかの項目は直せるようにする
+        && (incoming.class == current.class || incoming.class in get(vehicle).data.classes);
+    }
+
+    // 履歴に写した記録の中身が、実際の記録と一致するか
+    function isTripCopy(copy, trip) {
+      return copy is map
+        && copy.keys().hasAll(['odo', 'class', 'timestamp'])
+        && copy.keys().hasOnly(['odo', 'class', 'timestamp'])
+        && copy.odo == trip.odo
+        && copy.class == trip.class
+        && copy.timestamp == trip.timestamp;
+    }
+
+    function isValidNewRevision(trip, rid, incoming) {
+      let before = get(trip).data;
+      let after = getAfter(trip).data;
+      return incoming.keys().hasAll(['before', 'after', 'editedBy', 'editedAt', 'reason'])
+        && incoming.keys().hasOnly(['before', 'after', 'editedBy', 'editedAt', 'reason'])
+        // 同じバッチで記録の revision がちょうどこの番号へ進んでいること。
+        // 記録を書き換えずに履歴だけを足すことはできない
+        && after.get('revision', 0) == before.get('revision', 0) + 1
+        && string(after.revision) == rid
+        && isTripCopy(incoming.before, before)
+        && isTripCopy(incoming.after, after)
+        && incoming.editedBy == request.auth.uid
+        && incoming.editedAt == request.time
+        && incoming.reason is string
+        && incoming.reason.size() <= 200;
     }
 
     match /trips/{uid} {
@@ -101,6 +153,17 @@ service cloud.firestore {
         allow get, list: if canReadVehicle(/databases/$(database)/documents/vehicles/$(vid));
         allow create: if canWriteVehicle(/databases/$(database)/documents/vehicles/$(vid))
           && isValidNewTrip(/databases/$(database)/documents/vehicles/$(vid), request.resource.data);
+        // 削除はできない。編集は履歴の追加と組でだけ（上の isValidTripUpdate 参照）
+        allow update: if canWriteVehicle(/databases/$(database)/documents/vehicles/$(vid))
+          && isValidTripUpdate(/databases/$(database)/documents/vehicles/$(vid), request.resource.data, resource.data)
+          && existsAfter(/databases/$(database)/documents/vehicles/$(vid)/trips/$(tid)/revisions/$(string(request.resource.data.revision)));
+
+        // 編集履歴。追加しかできない
+        match /revisions/{rid} {
+          allow get, list: if canReadVehicle(/databases/$(database)/documents/vehicles/$(vid));
+          allow create: if canWriteVehicle(/databases/$(database)/documents/vehicles/$(vid))
+            && isValidNewRevision(/databases/$(database)/documents/vehicles/$(vid)/trips/$(tid), rid, request.resource.data);
+        }
       }
     }
 

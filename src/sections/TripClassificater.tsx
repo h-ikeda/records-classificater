@@ -2,13 +2,15 @@ import type { User } from 'firebase/auth';
 import { getFirestore, onSnapshot, doc, addDoc, query, writeBatch, getDoc, where, updateDoc, Timestamp } from 'firebase/firestore';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import NewTrip from './components/NewTrip';
+import TripEditor from './components/TripEditor';
 import { channelCollection, channelDoc } from '../firestore/channel';
 import { subscribeWithWatchdog } from '../firestore/watchdog';
-import { tripConverter, type Trip } from '../firestore/definitions/Trip';
+import { tripConverter, type Trip, type TripFields } from '../firestore/definitions/Trip';
 import { userConverter } from '../firestore/definitions/User';
 import { tripsConverter } from '../firestore/definitions/Trips';
 import { Vehicle, vehicleConverter } from '../firestore/definitions/Vehicle';
-import { calculateTrips, compareTimestamp } from '../trips/aggregate';
+import { calculateTrips, compareTimestamp, type TripIdentified } from '../trips/aggregate';
+import { editTrip, fetchRevisions } from '../trips/revisions';
 import { EMPTY_TRIPS_STATE, EMPTY_YEAR_STATE, yearKey } from '../trips/store';
 import { useTripStore } from '../trips/useTripStore';
 import Loader from '../components/Loader';
@@ -64,6 +66,9 @@ export default function TripClassificater({ currentUser }: { currentUser: User }
   const summaryOpen = summary.open && summary.vehicleId === currentVehicleId;
   const [vehicles, setVehicles] = useState<VehicleIdentified[]>([]);
   const [newTripEnabled, setNewTripEnabled] = useState(false);
+  // 編集中の記録。開いた時点の中身を持つ（編集履歴の before にはこれを写す。
+  // そのあいだにほかの端末で編集されていれば、ルールが食い違いを拒否する）
+  const [editingTrip, setEditingTrip] = useState<{ vehicleId: string, trip: TripIdentified } | null>(null);
   // 取得前の空データを「記録なし」と誤表示しないよう、読み込み完了を明示的に管理する
   const [userLoaded, setUserLoaded] = useState(false);
   const [vehiclesLoaded, setVehiclesLoaded] = useState(false);
@@ -319,6 +324,30 @@ export default function TripClassificater({ currentUser }: { currentUser: User }
     return null;
   }
 
+  // 記録を書き換え、編集履歴を残す。前後の記録との ODO の大小は追加と同じく確かめる
+  async function saveTripEdit(fields: TripFields, reason: string): Promise<string | null> {
+    if (!editingTrip) return '記録が選択されていません';
+    const { vehicleId, trip: current } = editingTrip;
+    const loaded = state.trips[vehicleId]?.trips || [];
+    // 読み込み済みは「新しいほうから連続した範囲」なので、次（より新しい）の記録は
+    // 必ずこの中にある。編集中の記録自身は前後に数えない
+    const nextTrip = [...loaded].reverse().find(({ id, timestamp }) => id !== current.id && compareTimestamp(fields.timestamp, timestamp) < 0);
+    const prevTrip = await store.findPrevious(vehicleId, fields.timestamp, current.id);
+    if (prevTrip && fields.odo <= prevTrip.odo) return `ODOは前の記録（${formatNumber(prevTrip.odo)} km）より大きい値を入力してください`;
+    if (nextTrip && fields.odo >= nextTrip.odo) return `ODOは次の記録（${formatNumber(nextTrip.odo)} km）より小さい値を入力してください`;
+    try {
+      const edited = await editTrip(db, { vehicleId, current, changes: fields, reason, editedBy: currentUser.uid });
+      store.applyEdit(vehicleId, edited);
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'permission-denied') {
+        return 'この記録は保存できませんでした。ほかの端末で先に編集されたか、編集の権限がありません。開き直してからもう一度お試しください';
+      }
+      throw error;
+    }
+    setEditingTrip(null);
+    return null;
+  }
+
   // 車両が 1 台も無いうちは、他の操作より先に車両名を尋ねる
   if (needsSetup) {
     return (
@@ -423,14 +452,28 @@ export default function TripClassificater({ currentUser }: { currentUser: User }
 
       {/* 走行記録一覧（新しい順） */}
       <ul className="space-y-3 pb-28">
-        {displayTrips.map(({ id, timestamp, odo, trip, class: cls }) => (
+        {displayTrips.map(({ id, timestamp, odo, trip, class: cls, revision }) => (
           <li
             key={id}
             className="rounded-xl border border-gray-200 bg-white shadow-sm p-4"
           >
             <div className="flex items-center justify-between gap-2">
               <span className="text-sm text-gray-500 tabular-nums">{formatDate(timestamp)}</span>
-              <span className={`${classStyle(cls)} text-xs font-medium px-2.5 py-1 rounded-full`}>{cls}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                {revision ? <span className="text-xs text-gray-400 whitespace-nowrap" title={`${revision} 回編集されています`}>編集済み</span> : null}
+                <span className={`${classStyle(cls)} text-xs font-medium px-2.5 py-1 rounded-full whitespace-nowrap`}>{cls}</span>
+                <button
+                  type="button"
+                  aria-label="この記録を編集"
+                  onClick={() => {
+                    const found = tripsState.trips.find((t) => t.id === id);
+                    if (currentVehicleId && found) setEditingTrip({ vehicleId: currentVehicleId, trip: found });
+                  }}
+                  className="text-xs text-gray-500 border border-gray-300 rounded-full px-2.5 py-1 whitespace-nowrap active:bg-gray-100"
+                >
+                  編集
+                </button>
+              </div>
             </div>
             <div className="mt-3 flex items-end justify-between gap-4">
               {trip ? (
@@ -501,6 +544,28 @@ export default function TripClassificater({ currentUser }: { currentUser: User }
         >
           <div className="w-full bg-white rounded-b-2xl px-5 pb-4 max-h-full overflow-y-auto shadow-2xl" style={{ paddingTop: 'calc(0.5rem + env(safe-area-inset-top))' }}>
             <NewTrip minOdo={lastODO} onSubmit={createTrip} onCancel={() => setNewTripEnabled(false)} classOptions={vehicleClasses} />
+          </div>
+        </div>
+      )}
+
+      {/* 編集フォーム（追加と同じく画面上端に出す）。車両を切り替えたら出さない */}
+      {editingTrip && editingTrip.vehicleId === currentVehicleId && (
+        <div
+          className="fixed inset-0 z-40 flex items-start bg-black/40"
+          onClick={(e) => { if (e.target === e.currentTarget) setEditingTrip(null); }}
+        >
+          <div className="w-full bg-white rounded-b-2xl px-5 pb-4 max-h-full overflow-y-auto shadow-2xl" style={{ paddingTop: 'calc(0.5rem + env(safe-area-inset-top))' }}>
+            <TripEditor
+              key={editingTrip.trip.id}
+              trip={editingTrip.trip}
+              classOptions={vehicleClasses}
+              currentUid={currentUser.uid}
+              onSubmit={saveTripEdit}
+              onCancel={() => setEditingTrip(null)}
+              loadRevisions={() => fetchRevisions(db, editingTrip.vehicleId, editingTrip.trip.id)}
+              formatDate={formatDate}
+              formatNumber={formatNumber}
+            />
           </div>
         </div>
       )}
